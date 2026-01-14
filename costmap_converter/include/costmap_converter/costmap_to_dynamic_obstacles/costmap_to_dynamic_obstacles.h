@@ -91,7 +91,7 @@ public:
    * @brief Initialize the plugin
    * @param nh Nodehandle that defines the namespace for parameters
    */
-  virtual void initialize(rclcpp::Node::SharedPtr nh);
+  virtual void initialize(rclcpp_lifecycle::LifecycleNode::SharedPtr nh);
 
   /**
    * @brief This method performs the actual work (conversion of the costmap to

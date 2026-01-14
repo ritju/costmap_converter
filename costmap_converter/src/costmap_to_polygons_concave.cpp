@@ -56,7 +56,7 @@ CostmapToPolygonsDBSConcaveHull::~CostmapToPolygonsDBSConcaveHull()
 //    delete dynamic_recfg_;
 }
 
-void CostmapToPolygonsDBSConcaveHull::initialize(rclcpp::Node::SharedPtr nh)
+void CostmapToPolygonsDBSConcaveHull::initialize(rclcpp_lifecycle::LifecycleNode::SharedPtr nh)
 { 
     BaseCostmapToPolygons::initialize(nh);
     

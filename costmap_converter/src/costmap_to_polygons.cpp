@@ -108,6 +108,10 @@ CostmapToPolygonsDBSMCCH::CostmapToPolygonsDBSMCCH() : BaseCostmapToPolygons()
   // dynamic_recfg_ = NULL;
   neighbor_size_x_ = neighbor_size_y_ = -1;
   offset_x_ = offset_y_ = 0.;
+  global_frame_id_ = "map"; // Default frame ID
+  obstacle_marker_pub_ = nullptr;
+  dbscan_obstacle_marker_pub_ = nullptr;
+  polygon_marker_pub_ = nullptr;
 }
 
 CostmapToPolygonsDBSMCCH::~CostmapToPolygonsDBSMCCH()
@@ -116,25 +120,47 @@ CostmapToPolygonsDBSMCCH::~CostmapToPolygonsDBSMCCH()
 //    delete dynamic_recfg_;
 }
 
-void CostmapToPolygonsDBSMCCH::initialize(rclcpp::Node::SharedPtr nh)
+void CostmapToPolygonsDBSMCCH::initialize(rclcpp_lifecycle::LifecycleNode::SharedPtr nh)
 {
     BaseCostmapToPolygons::initialize(nh);
 
     costmap_ = NULL;
 
-    parameter_.max_distance_ = 0.4;
-    nh->get_parameter_or<double>("cluster_max_distance", parameter_.max_distance_, parameter_.max_distance_);
+    // Parameters (declare if missing, then read)
+    if (!nh->has_parameter("cluster_max_distance")) {
+      nh->declare_parameter<double>("cluster_max_distance", 1.0);
+    }
+    if (!nh->has_parameter("cluster_min_pts")) {
+      nh->declare_parameter<int>("cluster_min_pts", 3);
+    }
+    if (!nh->has_parameter("cluster_max_pts")) {
+      nh->declare_parameter<int>("cluster_max_pts", 30);
+    }
+    if (!nh->has_parameter("convex_hull_min_pt_separation")) {
+      nh->declare_parameter<double>("convex_hull_min_pt_separation", 0.1);
+    }
+    if (!nh->has_parameter("global_frame")) {
+      nh->declare_parameter<std::string>("global_frame", "map");
+    }
 
-    parameter_.min_pts_ = 2;
-    nh->get_parameter_or<int>("cluster_min_pts", parameter_.min_pts_, parameter_.min_pts_);
-
-    parameter_.max_pts_ = 30;
-    nh->get_parameter_or<int>("cluster_max_pts", parameter_.max_pts_, parameter_.max_pts_);
-
-    parameter_.min_keypoint_separation_ = 0.1;
-    nh->get_parameter_or<double>("convex_hull_min_pt_separation", parameter_.min_keypoint_separation_, parameter_.min_keypoint_separation_);
+    nh->get_parameter("cluster_max_distance", parameter_.max_distance_);
+    nh->get_parameter("cluster_min_pts", parameter_.min_pts_);
+    nh->get_parameter("cluster_max_pts", parameter_.max_pts_);
+    nh->get_parameter("convex_hull_min_pt_separation", parameter_.min_keypoint_separation_);
+    nh->get_parameter("global_frame", global_frame_id_);
+    
+    // Log the loaded parameters for debugging
+    RCLCPP_INFO(getLogger(), "CostmapToPolygonsDBSMCCH parameters loaded: "
+                              "cluster_max_distance=%.2f, cluster_min_pts=%d, cluster_max_pts=%d, "
+                              "convex_hull_min_pt_separation=%.2f, global_frame=%s",
+                              parameter_.max_distance_, parameter_.min_pts_, parameter_.max_pts_,
+                              parameter_.min_keypoint_separation_, global_frame_id_.c_str());
 
     parameter_buffered_ = parameter_;
+    // create publisher for visualization of the obstacles
+    obstacle_marker_pub_ = nh->create_publisher<visualization_msgs::msg::Marker>("update_costmap_markers", 1);
+    dbscan_obstacle_marker_pub_ = nh->create_publisher<visualization_msgs::msg::Marker>("dbscan_obstacles", 1);
+    polygon_marker_pub_ = nh->create_publisher<visualization_msgs::msg::Marker>("polygon_obstacles", 1);
 
     // setup dynamic reconfigure
 //    dynamic_recfg_ = new dynamic_reconfigure::Server<CostmapToPolygonsDBSMCCHConfig>(nh);
@@ -171,6 +197,43 @@ void CostmapToPolygonsDBSMCCH::compute()
 
     // replace shared polygon container
     updatePolygonContainer(polygons);
+    auto marker = std::make_shared<visualization_msgs::msg::Marker>();
+    marker->header.stamp = this->now(); // 使用节点的时间
+    marker->header.frame_id = global_frame_id_;   // 非常重要！设置为您代价地图的坐标系，例如 "map" 或 "odom"
+    marker->ns = "polygon_obstacles";  
+    marker->id = 0; // 因为只发布一个Marker，所以ID固定为0
+    marker->type = visualization_msgs::msg::Marker::LINE_STRIP;
+    marker->action = visualization_msgs::msg::Marker::ADD;
+    marker->lifetime = rclcpp::Duration(0, 10000000);
+    marker->pose.orientation.w = 1.0;
+    // 设置Marker的尺寸（点的宽度和高度）
+    marker->scale.x = 0.05; // 点的宽度
+    marker->scale.y = 0.05; // 点的高度 
+    marker->scale.z = 0.0;  // 对于二维点，z尺度设为0 
+    // 设置Marker的颜色和透明度 (RGBA, 取值范围 0~1)
+    marker->color.r = 1.0;  // 红色
+    marker->color.g = 0.0;
+    marker->color.b = 0.0;
+    marker->color.a = 1.0;  // 不透明
+    // size_t total_points = 0;
+    // for (const auto& polygon : *polygons) {
+    //     total_points += polygon.points.size();
+    // }
+    // marker->points.resize(total_points);
+    marker->points.clear();
+    // size_t index = 0;
+    for (const auto& polygon : *polygons) {
+        for (const auto& point : polygon.points) {
+            geometry_msgs::msg::Point pt;
+            pt.x = point.x;
+            pt.y = point.y;
+            pt.z = 0.0;
+            marker->points.emplace_back(pt);
+        }
+    }
+    polygon_marker_pub_->publish(*marker);
+    
+
 }
 
 void CostmapToPolygonsDBSMCCH::setCostmap2D(nav2_costmap_2d::Costmap2D *costmap)
@@ -179,6 +242,13 @@ void CostmapToPolygonsDBSMCCH::setCostmap2D(nav2_costmap_2d::Costmap2D *costmap)
       return;
 
     costmap_ = costmap;
+    
+    // 调试信息：记录 costmap 对象指针和初始原点值
+    RCLCPP_INFO(getLogger(), 
+      "setCostmap2D: costmap ptr=%p, initial origin=(%.2f, %.2f), size=(%zu, %zu), resolution=%.3f",
+      static_cast<void*>(costmap_), costmap_->getOriginX(), costmap_->getOriginY(),
+      costmap_->getSizeInCellsX(), costmap_->getSizeInCellsY(),
+      costmap_->getResolution());
 
     updateCostmap2D();
 }
@@ -210,12 +280,47 @@ void CostmapToPolygonsDBSMCCH::updateCostmap2D()
         neighbor_size_y_ = cells_y;
         neighbor_lookup_.resize(neighbor_size_x_ * neighbor_size_y_);
       }
+      
+      // 关键修复：在清空 occupied_cells_ 之前，先更新 offset
+      // 这样确保所有新添加的点都使用相同的 offset
       offset_x_ = costmap_->getOriginX();
       offset_y_ = costmap_->getOriginY();
+      
+      // 调试信息：记录 costmap 对象信息和原点值
+      RCLCPP_WARN_THROTTLE(getLogger(), *getClock(), 5000,
+        "updateCostmap2D: costmap ptr=%p, origin=(%.2f, %.2f), size=(%zu, %zu), resolution=%.3f",
+        static_cast<void*>(costmap_), offset_x_, offset_y_, 
+        costmap_->getSizeInCellsX(), costmap_->getSizeInCellsY(),
+        costmap_->getResolution());
+      
+      // 清空邻居查找表
       for (auto& n : neighbor_lookup_)
         n.clear();
 
       // get indices of obstacle cells
+      // 注意：mapToWorld() 返回的坐标是相对于 global_frame（map）的世界坐标
+      // 这对于最终的障碍物多边形是正确的，但 pointToNeighborCells() 使用 offset_x_/offset_y_
+      // 来计算邻居查找索引，这应该也是正确的，因为 offset 是 costmap 的原点
+      
+      // 获取costmap分辨率，用于fallback计算
+      double resolution = costmap_->getResolution();
+      bool use_fallback = false;
+      size_t fallback_count = 0;
+      
+      // 竞态条件修复：在循环开始时记录原点值，并在循环中验证一致性
+      // 如果原点在循环过程中被更新（虽然不太可能，因为我们持有锁），
+      // 我们可以检测到并处理这种情况
+      double initial_origin_x = offset_x_;
+      double initial_origin_y = offset_y_;
+      
+      // 关键修复：检测 mapToWorld() 是否使用了错误的内部 origin 值
+      // 如果检测到一次不匹配，对所有后续点都使用手动计算
+      bool mapToWorld_broken = false;
+      
+      // 预先测试 mapToWorld() 是否正常工作（使用第一个障碍物点）
+      // 这样可以提前发现问题，避免处理大量错误数据
+      bool mapToWorld_tested = false;
+      
       for(std::size_t i = 0; i < costmap_->getSizeInCellsX(); i++)
       {
         for(std::size_t j = 0; j < costmap_->getSizeInCellsY(); j++)
@@ -223,14 +328,205 @@ void CostmapToPolygonsDBSMCCH::updateCostmap2D()
           int value = costmap_->getCost(i,j);
           if(value >= nav2_costmap_2d::LETHAL_OBSTACLE)
           {
+            // 验证原点是否在循环过程中被更新（竞态条件检测）
+            double current_origin_x = costmap_->getOriginX();
+            double current_origin_y = costmap_->getOriginY();
+            bool origin_changed = (std::abs(current_origin_x - initial_origin_x) > 0.01 ||
+                                   std::abs(current_origin_y - initial_origin_y) > 0.01);
+            
             double x, y;
-            costmap_->mapToWorld((unsigned int)i, (unsigned int)j, x, y);
+            
+            // 如果已经检测到 mapToWorld() 有问题，直接使用手动计算
+            if (mapToWorld_broken || origin_changed)
+            {
+              // 直接使用手动计算避免坐标错误
+              x = current_origin_x + (static_cast<double>(i) + 0.5) * resolution;
+              y = current_origin_y + (static_cast<double>(j) + 0.5) * resolution;
+              use_fallback = true;
+              fallback_count++;
+              
+              if (fallback_count == 1)
+              {
+                if (origin_changed)
+                {
+                  RCLCPP_WARN_THROTTLE(getLogger(), *getClock(), 5000,
+                    "Costmap origin changed during conversion (race condition detected). "
+                    "Initial origin: (%.2f, %.2f), Current origin: (%.2f, %.2f). "
+                    "Using manual calculation to avoid coordinate errors.",
+                    initial_origin_x, initial_origin_y, current_origin_x, current_origin_y);
+                }
+                else
+                {
+                  RCLCPP_WARN_THROTTLE(getLogger(), *getClock(), 5000,
+                    "mapToWorld() is broken, using manual calculation for all coordinates. "
+                    "Current origin: (%.2f, %.2f)",
+                    current_origin_x, current_origin_y);
+                }
+              }
+            }
+            else
+            {
+              // 尝试使用 mapToWorld()，但验证返回值
+              costmap_->mapToWorld((unsigned int)i, (unsigned int)j, x, y);
+              
+              // 关键修复：验证 mapToWorld() 返回的坐标是否合理
+              // 如果 mapToWorld() 使用的内部 origin 与 getOriginX() 不一致，
+              // 会导致所有坐标都偏移到原点附近
+              // 计算期望的坐标值（基于 getOriginX/Y 返回的正确值）
+              double expected_x = current_origin_x + (static_cast<double>(i) + 0.5) * resolution;
+              double expected_y = current_origin_y + (static_cast<double>(j) + 0.5) * resolution;
+              
+              // 如果 mapToWorld() 返回的坐标与期望值差异很大，说明内部 origin 值错误
+              // 阈值设为 0.5m，因为即使有小的浮点误差，也不应该超过这个值
+              double diff_x = std::abs(x - expected_x);
+              double diff_y = std::abs(y - expected_y);
+              bool coordinate_mismatch = (diff_x > 0.5 || diff_y > 0.5);
+              
+              // 第一次测试时，如果检测到不匹配，立即标记为 broken
+              if (!mapToWorld_tested)
+              {
+                mapToWorld_tested = true;
+                if (coordinate_mismatch)
+                {
+                  mapToWorld_broken = true;
+                  RCLCPP_ERROR_THROTTLE(getLogger(), *getClock(), 5000,
+                    "CRITICAL: mapToWorld() test failed on first obstacle! "
+                    "costmap ptr=%p, cell=(%zu, %zu), "
+                    "mapToWorld returned (%.2f, %.2f) but expected (%.2f, %.2f) "
+                    "based on getOriginX/Y (%.2f, %.2f). "
+                    "Difference: (%.2f, %.2f). "
+                    "This indicates costmap internal origin_x_/origin_y_ are WRONG. "
+                    "Using manual calculation for ALL coordinates.",
+                    static_cast<void*>(costmap_), i, j,
+                    x, y, expected_x, expected_y, current_origin_x, current_origin_y,
+                    diff_x, diff_y);
+                }
+                else
+                {
+                  RCLCPP_WARN_THROTTLE(getLogger(), *getClock(), 5000,
+                    "mapToWorld() test passed: cell=(%zu, %zu), "
+                    "returned (%.2f, %.2f), expected (%.2f, %.2f), diff=(%.3f, %.3f)",
+                    i, j, x, y, expected_x, expected_y, diff_x, diff_y);
+                }
+              }
+              
+              if (coordinate_mismatch || mapToWorld_broken)
+              {
+                // mapToWorld() 内部使用的 origin_x_/origin_y_ 与 getOriginX()/getOriginY() 不一致
+                // 这通常意味着 costmap 对象内部的 origin 值被错误地设置或未更新
+                // 标记为 broken，后续所有点都使用手动计算
+                if (!mapToWorld_broken)
+                {
+                  mapToWorld_broken = true;
+                }
+                use_fallback = true;
+                fallback_count++;
+                
+                if (fallback_count <= 3)  // 只记录前几次
+                {
+                  RCLCPP_WARN_THROTTLE(getLogger(), *getClock(), 2000,
+                    "mapToWorld() coordinate mismatch: cell=(%zu, %zu), "
+                    "returned (%.2f, %.2f) vs expected (%.2f, %.2f), "
+                    "origin=(%.2f, %.2f), diff=(%.2f, %.2f). Using manual calculation.",
+                    i, j, x, y, expected_x, expected_y, current_origin_x, current_origin_y,
+                    diff_x, diff_y);
+                }
+                
+                // 使用正确的坐标
+                x = expected_x;
+                y = expected_y;
+              }
+            }
+            
+            // 检测坐标转换是否失败：如果坐标接近原点(0,0)，但costmap原点不是原点
+            // 这通常意味着mapToWorld()内部使用了错误的原点值（可能是0或旧值）
+            // 此时应该使用fallback：手动计算相对于map原点的坐标
+            bool near_origin = (std::abs(x) < 0.1 && std::abs(y) < 0.1);
+            bool origin_not_zero = (std::abs(current_origin_x) > 0.1 || std::abs(current_origin_y) > 0.1);
+            
+            if (near_origin && origin_not_zero && !origin_changed)
+            {
+              // 坐标转换失败，使用fallback：手动计算相对于map原点的坐标
+              // 公式：world_x = costmap_origin_x + (cell_x + 0.5) * resolution
+              // 使用我们刚刚从getOriginX/Y获取的offset值，而不是mapToWorld()内部可能错误的origin值
+              double fallback_x = offset_x_ + (static_cast<double>(i) + 0.5) * resolution;
+              double fallback_y = offset_y_ + (static_cast<double>(j) + 0.5) * resolution;
+              
+              use_fallback = true;
+              fallback_count++;
+              
+              if (fallback_count == 1)  // 只记录第一次fallback
+              {
+                RCLCPP_WARN_THROTTLE(getLogger(), *getClock(), 5000,
+                  "Coordinate transformation failed! Using fallback calculation. "
+                  "mapToWorld returned (%.2f, %.2f) but costmap origin is (%.2f, %.2f). "
+                  "Using manual calculation: (%.2f, %.2f) for cell (%zu, %zu)",
+                  x, y, offset_x_, offset_y_, fallback_x, fallback_y, i, j);
+              }
+              
+              x = fallback_x;
+              y = fallback_y;
+            }
+            else if (near_origin && occupied_cells_.size() > 10)
+            {
+              // 如果确实接近原点，记录警告但不使用fallback
+              RCLCPP_WARN_THROTTLE(getLogger(), *getClock(), 5000,
+                "Warning: Many obstacles near origin (%.2f, %.2f). Costmap origin: (%.2f, %.2f). "
+                "This may indicate a coordinate transformation issue.",
+                x, y, offset_x_, offset_y_);
+            }
+            
             addPoint(x, y);
           }
         }
       }
-}
+      
+      // 如果使用了fallback，记录统计信息
+      if (use_fallback)
+      {
+        RCLCPP_WARN_THROTTLE(getLogger(), *getClock(), 5000,
+          "Used fallback coordinate calculation for %zu obstacles. "
+          "This indicates mapToWorld() may be using incorrect origin values.",
+          fallback_count);
+      }
+      
+      // 调试信息：记录第一个和最后一个障碍物的坐标
+      if (!occupied_cells_.empty())
+      {
+        RCLCPP_WARN_THROTTLE(getLogger(), *getClock(), 2000,
+          "Costmap converter: %zu obstacles found. First: (%.2f, %.2f), Last: (%.2f, %.2f). "
+          "Costmap origin: (%.2f, %.2f), Size: %.2fx%.2f m",
+          occupied_cells_.size(),
+          occupied_cells_.front().x, occupied_cells_.front().y,
+          occupied_cells_.back().x, occupied_cells_.back().y,
+          offset_x_, offset_y_,
+          costmap_->getSizeInMetersX(), costmap_->getSizeInMetersY());
+      }
+      // auto marker = std::make_shared<visualization_msgs::msg::Marker>();
+      // marker->header.stamp = this->now(); // 使用节点的时间
+      // marker->header.frame_id = "odom";   // 非常重要！设置为您代价地图的坐标系，例如 "map" 或 "odom"
 
+      // marker->ns = "costmap_obstacles";
+      // marker->id = 0; // 因为只发布一个Marker，所以ID固定为0
+      // marker->type = visualization_msgs::msg::Marker::POINTS;
+      // marker->action = visualization_msgs::msg::Marker::ADD;
+
+      // // 设置Marker的尺寸（点的宽度和高度）
+      // marker->scale.x = 0.05; // 点的宽度
+      // marker->scale.y = 0.05; // 点的高度
+      // marker->scale.z = 0.0;  // 对于二维点，z尺度设为0
+
+      // // 设置Marker的颜色和透明度 (RGBA, 取值范围 0~1)
+      // marker->color.r = 1.0;  // 红色
+      // marker->color.g = 0.0;
+      // marker->color.b = 0.0;
+      // marker->color.a = 1.0;  // 不透明
+      // marker->points.resize(occupied_cells_.size());
+      // for (size_t i = 0; i < occupied_cells_.size(); ++i) {
+      //   occupied_cells_[i].toPointMsg(marker->points[i]); // 将KeyPoint转换为Point消息
+      // }
+      // obstacle_marker_pub_->publish(*marker);
+}
 
 void CostmapToPolygonsDBSMCCH::dbScan(std::vector< std::vector<KeyPoint> >& clusters)
 {
@@ -285,6 +581,35 @@ void CostmapToPolygonsDBSMCCH::dbScan(std::vector< std::vector<KeyPoint> >& clus
       }
     }
   }
+  // auto marker = std::make_shared<visualization_msgs::msg::Marker>();
+  // marker->header.stamp = this->now(); // 使用节点的时间
+  // marker->header.frame_id = "odom";   // 非常重要！设置为您代价地图的坐标系，例如 "map" 或 "odom"
+  // marker->ns = "dbscan_obstacles";
+  // marker->id = 0; // 因为只发布一个Marker，所以ID固定为0
+  // marker->type = visualization_msgs::msg::Marker::POINTS;
+  // marker->action = visualization_msgs::msg::Marker::ADD;
+  // // 设置Marker的尺寸（点的宽度和高度）
+  // marker->scale.x = 0.1; // 点的宽度
+  // marker->scale.y = 0.1; // 点的高度
+  // marker->scale.z = 0.0;  // 对于二维点，z尺度设为0
+  // // 设置Marker的颜色和透明度 (RGBA, 取值范围 0~1)
+  // marker->color.r = 0.0;  // 红色
+  // marker->color.g = 1.0;
+  // marker->color.b = 0.0;
+  // marker->color.a = 1.0;  // 不透明
+  // int total_points = 0;
+  // for (const auto& cluster : clusters) {
+  //   total_points += cluster.size();
+  // }
+  // marker->points.resize(total_points);
+  // int index = 0;
+  // for (const auto& cluster : clusters) {
+  //   for (const auto& point : cluster) {
+  //     point.toPointMsg(marker->points[index++]); // 将KeyPoint转换为Point消息
+  //   }
+  // }
+  // dbscan_obstacle_marker_pub_->publish(*marker);
+    
 }
 
 void CostmapToPolygonsDBSMCCH::regionQuery(int curr_index, std::vector<int>& neighbors)

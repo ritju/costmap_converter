@@ -128,7 +128,7 @@ class CostmapToPolygonsDBSMCCH : public BaseCostmapToPolygons
      * @brief Initialize the plugin
      * @param nh Nodehandle that defines the namespace for parameters
      */
-    virtual void initialize(rclcpp::Node::SharedPtr nh) override;
+    virtual void initialize(rclcpp_lifecycle::LifecycleNode::SharedPtr nh) override;
     
     /**
      * @brief This method performs the actual work (conversion of the costmap to polygons)
@@ -326,6 +326,10 @@ class CostmapToPolygonsDBSMCCH : public BaseCostmapToPolygons
     //dynamic_reconfigure::Server<CostmapToPolygonsDBSMCCHConfig>* dynamic_recfg_; //!< Dynamic reconfigure server to allow config modifications at runtime
    
     nav2_costmap_2d::Costmap2D *costmap_; //!< Pointer to the costmap2d
+    std::string global_frame_id_; //!< Global frame ID for the costmap (e.g., "map" or "odom")
+    rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr obstacle_marker_pub_; //!< Publisher for visualization of the obstacles
+    rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr dbscan_obstacle_marker_pub_; //!< Publisher for visualization of the obstacles
+    rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr polygon_marker_pub_; //!< Publisher for visualization of the polygons
    
 }; 
 

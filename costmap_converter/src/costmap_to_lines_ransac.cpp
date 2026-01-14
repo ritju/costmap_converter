@@ -55,7 +55,7 @@ CostmapToLinesDBSRANSAC::~CostmapToLinesDBSRANSAC()
 //    delete dynamic_recfg_;
 }
   
-void CostmapToLinesDBSRANSAC::initialize(rclcpp::Node::SharedPtr nh)
+void CostmapToLinesDBSRANSAC::initialize(rclcpp_lifecycle::LifecycleNode::SharedPtr nh)
 { 
     BaseCostmapToPolygons::initialize(nh);
     

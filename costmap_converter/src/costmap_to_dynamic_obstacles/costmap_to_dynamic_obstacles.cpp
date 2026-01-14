@@ -23,7 +23,7 @@ CostmapToDynamicObstacles::~CostmapToDynamicObstacles()
 //    delete dynamic_recfg_;
 }
 
-void CostmapToDynamicObstacles::initialize(rclcpp::Node::SharedPtr nh)
+void CostmapToDynamicObstacles::initialize(rclcpp_lifecycle::LifecycleNode::SharedPtr nh)
 {
   BaseCostmapToPolygons::initialize(nh);
   

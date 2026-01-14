@@ -120,7 +120,7 @@ class CostmapStandaloneConversion : public rclcpp::Node {
     if (converter_) {
       converter_->setOdomTopic(odom_topic);
       converter_->initialize(
-          std::make_shared<rclcpp::Node>("intra_node", "costmap_converter"));
+          std::make_shared<rclcpp_lifecycle::LifecycleNode>("intra_node", "costmap_converter"));
       converter_->startWorker(std::make_shared<rclcpp::Rate>(5),
                               costmap_ros_->getCostmap(), true);
     }

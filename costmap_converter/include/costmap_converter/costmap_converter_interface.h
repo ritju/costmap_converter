@@ -44,6 +44,7 @@
 #include <memory>
 
 #include <rclcpp/rclcpp.hpp>
+#include <rclcpp/executors/single_threaded_executor.hpp>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
 #include <nav2_costmap_2d/costmap_2d.hpp>
 #include <nav2_costmap_2d/costmap_2d_ros.hpp>
@@ -84,7 +85,7 @@ public:
      * @brief Initialize the plugin
      * @param nh Nodehandle that defines the namespace for parameters
      */
-    virtual void initialize(rclcpp::Node::SharedPtr nh) {
+    virtual void initialize(rclcpp_lifecycle::LifecycleNode::SharedPtr nh) {
       nh_ = nh;
     }
     
@@ -194,16 +195,24 @@ public:
       
       if (spin_thread)
       {
-        RCLCPP_DEBUG(nh_->get_logger(), "costmap_converter", "Spinning up a thread for the CostmapToPolygons plugin");
+        RCLCPP_DEBUG(nh_->get_logger(), "Spinning up a thread for the CostmapToPolygons plugin");
         need_to_terminate_ = false;
         
+        // IMPORTANT:
+        // In Nav2 component containers, the lifecycle node (e.g. /controller_server) is already added to an executor.
+        // Spinning the whole node in another thread/executor will throw:
+        //   "Node '...' has already been added to an executor."
+        // Instead, create a dedicated callback group and spin ONLY that group in a private executor.
+        worker_cb_group_ = nh_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
         worker_timer_ = nh_->create_wall_timer(
                     rate->period(),
-                    std::bind(&BaseCostmapToPolygons::workerCallback, this));
+                    std::bind(&BaseCostmapToPolygons::workerCallback, this),
+                    worker_cb_group_);
         spin_thread_ = new std::thread(std::bind(&BaseCostmapToPolygons::spinThread, this));
       }
       else
       {
+        worker_cb_group_.reset();
         worker_timer_ = nh_->create_wall_timer(
                     rate->period(),
                     std::bind(&BaseCostmapToPolygons::workerCallback, this));
@@ -217,6 +226,7 @@ public:
     void stopWorker()
     {
       if (worker_timer_) worker_timer_->cancel();
+      worker_cb_group_.reset();
       if (spin_thread_)
       {
         {
@@ -242,14 +252,19 @@ protected:
      */
     void spinThread()
     {
+      rclcpp::executors::SingleThreadedExecutor exec;
+      if (worker_cb_group_)
+      {
+        exec.add_callback_group(worker_cb_group_, nh_->get_node_base_interface());
+      }
       while (rclcpp::ok())
       {
         {
           std::lock_guard<std::mutex> terminate_lock(terminate_mutex_);
           if (need_to_terminate_)
             break;
-          rclcpp::spin_some(nh_);
         }
+        exec.spin_some();
       }
     }
     
@@ -272,9 +287,15 @@ protected:
         return nh_->now();
     }
     
+    rclcpp::Clock::SharedPtr getClock() const
+    {
+        return nh_->get_clock();
+    }
+    
 private:
   rclcpp::TimerBase::SharedPtr worker_timer_;
-  rclcpp::Node::SharedPtr nh_;
+  rclcpp::CallbackGroup::SharedPtr worker_cb_group_;
+  rclcpp_lifecycle::LifecycleNode::SharedPtr nh_;
   std::thread* spin_thread_;
   std::mutex terminate_mutex_;
   bool need_to_terminate_;
@@ -297,7 +318,7 @@ public:
    *                    costmap_converter::CostmapToPolygonsDBSMCCH
    * @param nh_parent   NodeHandle which is extended by the namespace of the static conversion plugin
    */
-  void loadStaticCostmapConverterPlugin(const std::string& plugin_name, rclcpp::Node::SharedPtr nh_parent)
+  void loadStaticCostmapConverterPlugin(const std::string& plugin_name, rclcpp_lifecycle::LifecycleNode::SharedPtr nh_parent)
   {
     try
     {
@@ -310,7 +331,7 @@ public:
 //      std::string raw_plugin_name = static_converter_loader_.getName(plugin_name);
       static_costmap_converter_->initialize(nh_parent);
       setStaticCostmapConverterPlugin(static_costmap_converter_);
-      RCLCPP_INFO(getLogger(), "CostmapToDynamicObstacles: underlying costmap conversion plugin for static obstacles %s loaded.", plugin_name);
+      RCLCPP_INFO(getLogger(), "CostmapToDynamicObstacles: underlying costmap conversion plugin for static obstacles %s loaded.", plugin_name.c_str());
     }
     catch(const pluginlib::PluginlibException& ex)
     {
