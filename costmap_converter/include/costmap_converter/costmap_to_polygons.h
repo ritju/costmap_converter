@@ -43,8 +43,10 @@
 #include <costmap_converter/costmap_converter_interface.h>
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <visualization_msgs/msg/marker.hpp>
+#include <visualization_msgs/msg/marker_array.hpp>
 #include <geometry_msgs/msg/point.hpp>
 #include <geometry_msgs/msg/polygon.hpp>
+#include <costmap_converter_msgs/msg/obstacle_array_msg.hpp>
 #include <vector>
 #include <algorithm>
 #include <mutex>
@@ -308,7 +310,7 @@ class CostmapToPolygonsDBSMCCH : public BaseCostmapToPolygons
     Parameters parameter_buffered_; //< the buffered parameters that are offered to dynamic reconfigure
     std::mutex parameter_mutex_;  //!< Mutex that keeps track about the ownership of the shared polygon instance
    
-  private:
+  protected:
        
     /**
      * @brief Callback for the dynamic_reconfigure node.
@@ -329,7 +331,8 @@ class CostmapToPolygonsDBSMCCH : public BaseCostmapToPolygons
     std::string global_frame_id_; //!< Global frame ID for the costmap (e.g., "map" or "odom")
     rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr obstacle_marker_pub_; //!< Publisher for visualization of the obstacles
     rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr dbscan_obstacle_marker_pub_; //!< Publisher for visualization of the obstacles
-    rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr polygon_marker_pub_; //!< Publisher for visualization of the polygons
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr polygon_marker_pub_; //!< Publisher for visualization of the polygons (MarkerArray format)
+    rclcpp::Publisher<costmap_converter_msgs::msg::ObstacleArrayMsg>::SharedPtr obstacles_pub_; //!< Publisher for converted obstacles
    
 }; 
 

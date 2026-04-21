@@ -152,7 +152,18 @@ void CostmapToLinesDBSMCCH::extractPointsAndLines(std::vector<KeyPoint>& cluster
    }
    int n = (int)polygon.points.size();
      
-   for (int i=1; i<n; ++i) // this implemenation requires an explicitly closed polygon (start vertex = end vertex)
+   // Check if polygon is closed (first point == last point)
+   bool is_closed = (n > 2 && 
+                     std::abs(polygon.points[0].x - polygon.points[n-1].x) < 1e-5 &&
+                     std::abs(polygon.points[0].y - polygon.points[n-1].y) < 1e-5);
+   
+   // Adjust loop to handle closed polygons correctly
+   int loop_end = is_closed ? n - 1 : n;
+   
+   // Use a boolean vector to mark which cluster points have been used
+   std::vector<bool> cluster_used(cluster.size(), false);
+     
+   for (int i=1; i<loop_end; ++i) // this implemenation requires an explicitly closed polygon (start vertex = end vertex)
    {
         const geometry_msgs::msg::Point32* vertex1 = &polygon.points[i-1];
         const geometry_msgs::msg::Point32* vertex2 = &polygon.points[i];
@@ -185,13 +196,16 @@ void CostmapToLinesDBSMCCH::extractPointsAndLines(std::vector<KeyPoint>& cluster
         
         for (std::size_t k = 0; k < cluster.size(); ++k)
         {
+            // Skip already used points
+            if (cluster_used[k])
+              continue;
+              
             bool is_inbetween = false;
             double dist_line_to_point = computeDistanceToLineSegment( cluster[k], *vertex1, *vertex2, &is_inbetween );
 
             if(is_inbetween && dist_line_to_point <= support_pts_max_dist_)
             {
               support_points.push_back(k);
-              continue;
             }
         }
 
@@ -234,52 +248,113 @@ void CostmapToLinesDBSMCCH::extractPointsAndLines(std::vector<KeyPoint>& cluster
           line.points.push_back(*vertex2);
           lines = line; // back insertion
           
-          // remove inlier from list
-          // iterate in reverse order, otherwise indices are not valid after erasing elements
-          std::vector<std::size_t>::reverse_iterator support_it = support_points.rbegin();
-          for (; support_it != support_points.rend(); ++support_it)
+          // Mark support points as used
+          for (std::size_t idx : support_points)
           {
-            cluster.erase(cluster.begin() + *support_it);
+            cluster_used[idx] = true;
           }
         }
         else
         {
-            // remove goal, since it will be added in the subsequent iteration
-            //support_points.pop_back();
-          // old:
-//             // add vertex 1 as single point
-//             geometry_msgs::msg::Polygon point;
-//             point.points.push_back(*vertex1);
-//             lines = point; // back insertion
-
-           // add complete inlier set as points 
-//            for (int k = 0; k < int(support_points.size()); ++k)
-//            {
-//               geometry_msgs::msg::Polygon polygon;
-//               convertPointToPolygon(cluster[support_points[k]], polygon);
-//               lines = polygon; // back insertion
-//            }
-           
-          // remove inlier from list and add them as point obstacles
-          // iterate in reverse order, otherwise indices are not valid after erasing elements
-          std::vector<std::size_t>::reverse_iterator support_it = support_points.rbegin();
-          for (; support_it != support_points.rend(); ++support_it)
+          // Add support points as point obstacles and mark them as used
+          for (std::size_t idx : support_points)
           {
-            geometry_msgs::msg::Polygon polygon;
-            convertPointToPolygon(cluster[*support_it], polygon);
-            lines = polygon; // back insertion
+            geometry_msgs::msg::Polygon point_polygon;
+            convertPointToPolygon(cluster[idx], point_polygon);
+            lines = point_polygon; // back insertion
+            cluster_used[idx] = true;
+          }
+        }
+    }
+    
+    // Handle last edge if polygon is not closed
+    if (!is_closed && n > 1)
+    {
+        const geometry_msgs::msg::Point32* vertex1 = &polygon.points[n-1];
+        const geometry_msgs::msg::Point32* vertex2 = &polygon.points[0];
+        
+        double dx = vertex2->x - vertex1->x;
+        double dy = vertex2->y - vertex1->y;
+        
+        //Search support points
+        std::vector<std::size_t> support_points;
+        
+        for (std::size_t k = 0; k < cluster.size(); ++k)
+        {
+            // Skip already used points
+            if (cluster_used[k])
+              continue;
+              
+            bool is_inbetween = false;
+            double dist_line_to_point = computeDistanceToLineSegment( cluster[k], *vertex1, *vertex2, &is_inbetween );
             
-            cluster.erase(cluster.begin() + *support_it);
+            if(is_inbetween && dist_line_to_point <= support_pts_max_dist_)
+            {
+              support_points.push_back(k);
+            }
+        }
+        
+        bool is_line = true;
+        if (support_pts_max_dist_inbetween_ != 0)
+        {
+          if ((int)support_points.size() >= min_support_pts_ + 2)
+          {
+            if (std::abs(dx) >= std::abs(dy))
+              std::sort(support_points.begin(), support_points.end(), std::bind(sort_keypoint_x, std::placeholders::_1, std::placeholders::_2, std::cref(cluster)));
+            else 
+              std::sort(support_points.begin(), support_points.end(), std::bind(sort_keypoint_y, std::placeholders::_1, std::placeholders::_2, std::cref(cluster)));
+            
+            for (int k = 1; k < int(support_points.size()); ++k)
+            {
+              double dist_x = cluster[support_points[k]].x - cluster[support_points[k-1]].x;
+              double dist_y = cluster[support_points[k]].y - cluster[support_points[k-1]].y;
+              double dist = std::sqrt( dist_x*dist_x + dist_y*dist_y);
+              if (dist > support_pts_max_dist_inbetween_)
+              {
+                is_line = false;
+                break;
+              }
+            }
+          }
+          else
+            is_line = false;
+        }
+        
+        if (is_line)
+        {
+          geometry_msgs::msg::Polygon line;
+          line.points.push_back(*vertex1);
+          line.points.push_back(*vertex2);
+          lines = line;
+          
+          // Mark support points as used
+          for (std::size_t idx : support_points)
+          {
+            cluster_used[idx] = true;
+          }
+        }
+        else
+        {
+          // Add support points as point obstacles and mark them as used
+          for (std::size_t idx : support_points)
+          {
+            geometry_msgs::msg::Polygon point_polygon;
+            convertPointToPolygon(cluster[idx], point_polygon);
+            lines = point_polygon;
+            cluster_used[idx] = true;
           }
         }
     }
  
-    // add all remaining cluster points, that do not belong to a line
-    for (int i=0; i<(int)cluster.size();++i)
+    // add all remaining cluster points that do not belong to a line
+    for (std::size_t i = 0; i < cluster.size(); ++i)
+    {
+        if (!cluster_used[i])
     {
         geometry_msgs::msg::Polygon polygon;
         convertPointToPolygon(cluster[i], polygon);
         lines = polygon; // back insertion
+        }
     }
 
 }

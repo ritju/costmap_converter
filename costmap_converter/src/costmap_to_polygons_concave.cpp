@@ -45,6 +45,9 @@ PLUGINLIB_EXPORT_CLASS(costmap_converter::CostmapToPolygonsDBSConcaveHull, costm
 namespace costmap_converter
 {
     
+// Local storage for global_frame used when publishing teb_costmap_obstacles
+static std::string g_concave_global_frame_id = "map";
+    
 CostmapToPolygonsDBSConcaveHull::CostmapToPolygonsDBSConcaveHull() : CostmapToPolygonsDBSMCCH()
 {
 //  dynamic_recfg_ = NULL;
@@ -77,6 +80,13 @@ void CostmapToPolygonsDBSConcaveHull::initialize(rclcpp_lifecycle::LifecycleNode
     concave_hull_depth_ = 2.0;
     nh->get_parameter_or<double>("concave_hull_depth", concave_hull_depth_, concave_hull_depth_);
     
+    // get global_frame for publishing teb_costmap_obstacles (separate from base class' private member)
+    nh->get_parameter_or<std::string>("global_frame", g_concave_global_frame_id, g_concave_global_frame_id);
+    
+    // publish converted obstacles for TEB / external consumers
+    obstacles_pub_ = nh->create_publisher<costmap_converter_msgs::msg::ObstacleArrayMsg>(
+      "teb_costmap_obstacles", rclcpp::QoS(1).best_effort());
+
     // setup dynamic reconfigure
 //    dynamic_recfg_ = new dynamic_reconfigure::Server<CostmapToPolygonsDBSConcaveHullConfig>(nh);
 //    dynamic_reconfigure::Server<CostmapToPolygonsDBSConcaveHullConfig>::CallbackType cb = boost::bind(&CostmapToPolygonsDBSConcaveHull::reconfigureCB, this, _1, _2);
@@ -112,6 +122,20 @@ void CostmapToPolygonsDBSConcaveHull::compute()
     
     // replace shared polygon container
     updatePolygonContainer(polygons);
+
+    // Publish ObstacleArrayMsg converted from polygons (for TEB planner / other consumers)
+    if (obstacles_pub_) {
+      costmap_converter_msgs::msg::ObstacleArrayMsg msg;
+      msg.header.stamp = this->now();
+      msg.header.frame_id = g_concave_global_frame_id;
+      msg.obstacles.reserve(polygons->size());
+      for (const auto & poly : *polygons) {
+        costmap_converter_msgs::msg::ObstacleMsg obst;
+        obst.polygon = poly;
+        msg.obstacles.push_back(obst);
+      }
+      obstacles_pub_->publish(msg);
+    }
 }
 
 

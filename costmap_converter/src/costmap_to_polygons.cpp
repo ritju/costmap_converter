@@ -160,7 +160,10 @@ void CostmapToPolygonsDBSMCCH::initialize(rclcpp_lifecycle::LifecycleNode::Share
     // create publisher for visualization of the obstacles
     obstacle_marker_pub_ = nh->create_publisher<visualization_msgs::msg::Marker>("update_costmap_markers", 1);
     dbscan_obstacle_marker_pub_ = nh->create_publisher<visualization_msgs::msg::Marker>("dbscan_obstacles", 1);
-    polygon_marker_pub_ = nh->create_publisher<visualization_msgs::msg::Marker>("polygon_obstacles", 1);
+    polygon_marker_pub_ = nh->create_publisher<visualization_msgs::msg::MarkerArray>("polygon_obstacles", 1);
+    // publish converted obstacles continuously from the converter itself (not in TEB)
+    obstacles_pub_ = nh->create_publisher<costmap_converter_msgs::msg::ObstacleArrayMsg>(
+      "teb_costmap_obstacles", rclcpp::QoS(1).best_effort());
 
     // setup dynamic reconfigure
 //    dynamic_recfg_ = new dynamic_reconfigure::Server<CostmapToPolygonsDBSMCCHConfig>(nh);
@@ -197,41 +200,70 @@ void CostmapToPolygonsDBSMCCH::compute()
 
     // replace shared polygon container
     updatePolygonContainer(polygons);
-    auto marker = std::make_shared<visualization_msgs::msg::Marker>();
-    marker->header.stamp = this->now(); // 使用节点的时间
-    marker->header.frame_id = global_frame_id_;   // 非常重要！设置为您代价地图的坐标系，例如 "map" 或 "odom"
-    marker->ns = "polygon_obstacles";  
-    marker->id = 0; // 因为只发布一个Marker，所以ID固定为0
-    marker->type = visualization_msgs::msg::Marker::LINE_STRIP;
-    marker->action = visualization_msgs::msg::Marker::ADD;
-    marker->lifetime = rclcpp::Duration(0, 10000000);
-    marker->pose.orientation.w = 1.0;
-    // 设置Marker的尺寸（点的宽度和高度）
-    marker->scale.x = 0.05; // 点的宽度
-    marker->scale.y = 0.05; // 点的高度 
-    marker->scale.z = 0.0;  // 对于二维点，z尺度设为0 
+
+    // Publish ObstacleArrayMsg converted from polygons (for TEB planner)
+    if (obstacles_pub_) {
+      costmap_converter_msgs::msg::ObstacleArrayMsg msg;
+      msg.header.stamp = this->now();
+      msg.header.frame_id = global_frame_id_;
+      msg.obstacles.reserve(polygons->size());
+      for (const auto & poly : *polygons) {
+        costmap_converter_msgs::msg::ObstacleMsg obst;
+        obst.polygon = poly;
+        msg.obstacles.push_back(obst);
+      }
+      obstacles_pub_->publish(msg);
+    }
+    
+    // Publish MarkerArray for visualization in RViz (each obstacle as a separate Marker)
+    if (polygon_marker_pub_) {
+      visualization_msgs::msg::MarkerArray marker_array;
+      marker_array.markers.reserve(polygons->size());
+      
+      for (size_t i = 0; i < polygons->size(); ++i) {
+        const auto & poly = (*polygons)[i];
+        visualization_msgs::msg::Marker marker;
+        marker.header.stamp = this->now();
+        marker.header.frame_id = global_frame_id_;
+        marker.ns = "polygon_obstacles";
+        marker.id = static_cast<int>(i);
+        marker.type = visualization_msgs::msg::Marker::LINE_STRIP;
+        marker.action = visualization_msgs::msg::Marker::ADD;
+        marker.lifetime = rclcpp::Duration(0, 10000000); // 10 seconds
+        marker.pose.orientation.w = 1.0;
+        
+        // 设置Marker的尺寸（线的宽度）
+        marker.scale.x = 0.05; // 线宽
+        marker.scale.y = 0.0;
+        marker.scale.z = 0.0;
+        
     // 设置Marker的颜色和透明度 (RGBA, 取值范围 0~1)
-    marker->color.r = 1.0;  // 红色
-    marker->color.g = 0.0;
-    marker->color.b = 0.0;
-    marker->color.a = 1.0;  // 不透明
-    // size_t total_points = 0;
-    // for (const auto& polygon : *polygons) {
-    //     total_points += polygon.points.size();
-    // }
-    // marker->points.resize(total_points);
-    marker->points.clear();
-    // size_t index = 0;
-    for (const auto& polygon : *polygons) {
-        for (const auto& point : polygon.points) {
+        marker.color.r = 1.0;  // 红色
+        marker.color.g = 0.0;
+        marker.color.b = 0.0;
+        marker.color.a = 1.0;  // 不透明
+        
+        // 添加多边形顶点（闭合多边形，添加第一个点到最后）
+        marker.points.reserve(poly.points.size() + 1);
+        for (const auto & point : poly.points) {
             geometry_msgs::msg::Point pt;
             pt.x = point.x;
             pt.y = point.y;
             pt.z = 0.0;
-            marker->points.emplace_back(pt);
+          marker.points.push_back(pt);
         }
+        // 如果多边形未闭合，添加第一个点以闭合
+        if (!poly.points.empty() && 
+            (marker.points.front().x != marker.points.back().x || 
+             marker.points.front().y != marker.points.back().y)) {
+          marker.points.push_back(marker.points.front());
+        }
+        
+        marker_array.markers.push_back(marker);
+      }
+      
+      polygon_marker_pub_->publish(marker_array);
     }
-    polygon_marker_pub_->publish(*marker);
     
 
 }
@@ -244,11 +276,11 @@ void CostmapToPolygonsDBSMCCH::setCostmap2D(nav2_costmap_2d::Costmap2D *costmap)
     costmap_ = costmap;
     
     // 调试信息：记录 costmap 对象指针和初始原点值
-    RCLCPP_INFO(getLogger(), 
-      "setCostmap2D: costmap ptr=%p, initial origin=(%.2f, %.2f), size=(%zu, %zu), resolution=%.3f",
-      static_cast<void*>(costmap_), costmap_->getOriginX(), costmap_->getOriginY(),
-      costmap_->getSizeInCellsX(), costmap_->getSizeInCellsY(),
-      costmap_->getResolution());
+    // RCLCPP_INFO(getLogger(), 
+    //   "setCostmap2D: costmap ptr=%p, initial origin=(%.2f, %.2f), size=(%zu, %zu), resolution=%.3f",
+    //   static_cast<void*>(costmap_), costmap_->getOriginX(), costmap_->getOriginY(),
+    //   costmap_->getSizeInCellsX(), costmap_->getSizeInCellsY(),
+    //   costmap_->getResolution());
 
     updateCostmap2D();
 }
@@ -287,11 +319,11 @@ void CostmapToPolygonsDBSMCCH::updateCostmap2D()
       offset_y_ = costmap_->getOriginY();
       
       // 调试信息：记录 costmap 对象信息和原点值
-      RCLCPP_WARN_THROTTLE(getLogger(), *getClock(), 5000,
-        "updateCostmap2D: costmap ptr=%p, origin=(%.2f, %.2f), size=(%zu, %zu), resolution=%.3f",
-        static_cast<void*>(costmap_), offset_x_, offset_y_, 
-        costmap_->getSizeInCellsX(), costmap_->getSizeInCellsY(),
-        costmap_->getResolution());
+      // RCLCPP_WARN_THROTTLE(getLogger(), *getClock(), 5000,
+      //   "updateCostmap2D: costmap ptr=%p, origin=(%.2f, %.2f), size=(%zu, %zu), resolution=%.3f",
+      //   static_cast<void*>(costmap_), offset_x_, offset_y_, 
+      //   costmap_->getSizeInCellsX(), costmap_->getSizeInCellsY(),
+      //   costmap_->getResolution());
       
       // 清空邻居查找表
       for (auto& n : neighbor_lookup_)
@@ -355,13 +387,13 @@ void CostmapToPolygonsDBSMCCH::updateCostmap2D()
                     "Using manual calculation to avoid coordinate errors.",
                     initial_origin_x, initial_origin_y, current_origin_x, current_origin_y);
                 }
-                else
-                {
-                  RCLCPP_WARN_THROTTLE(getLogger(), *getClock(), 5000,
-                    "mapToWorld() is broken, using manual calculation for all coordinates. "
-                    "Current origin: (%.2f, %.2f)",
-                    current_origin_x, current_origin_y);
-                }
+                // else
+                // {
+                //   RCLCPP_WARN_THROTTLE(getLogger(), *getClock(), 5000,
+                //     "mapToWorld() is broken, using manual calculation for all coordinates. "
+                //     "Current origin: (%.2f, %.2f)",
+                //     current_origin_x, current_origin_y);
+                // }
               }
             }
             else
@@ -401,13 +433,13 @@ void CostmapToPolygonsDBSMCCH::updateCostmap2D()
                     x, y, expected_x, expected_y, current_origin_x, current_origin_y,
                     diff_x, diff_y);
                 }
-                else
-                {
-                  RCLCPP_WARN_THROTTLE(getLogger(), *getClock(), 5000,
-                    "mapToWorld() test passed: cell=(%zu, %zu), "
-                    "returned (%.2f, %.2f), expected (%.2f, %.2f), diff=(%.3f, %.3f)",
-                    i, j, x, y, expected_x, expected_y, diff_x, diff_y);
-                }
+                // else
+                // {
+                //   RCLCPP_WARN_THROTTLE(getLogger(), *getClock(), 5000,
+                //     "mapToWorld() test passed: cell=(%zu, %zu), "
+                //     "returned (%.2f, %.2f), expected (%.2f, %.2f), diff=(%.3f, %.3f)",
+                //     i, j, x, y, expected_x, expected_y, diff_x, diff_y);
+                // }
               }
               
               if (coordinate_mismatch || mapToWorld_broken)
@@ -491,17 +523,17 @@ void CostmapToPolygonsDBSMCCH::updateCostmap2D()
       }
       
       // 调试信息：记录第一个和最后一个障碍物的坐标
-      if (!occupied_cells_.empty())
-      {
-        RCLCPP_WARN_THROTTLE(getLogger(), *getClock(), 2000,
-          "Costmap converter: %zu obstacles found. First: (%.2f, %.2f), Last: (%.2f, %.2f). "
-          "Costmap origin: (%.2f, %.2f), Size: %.2fx%.2f m",
-          occupied_cells_.size(),
-          occupied_cells_.front().x, occupied_cells_.front().y,
-          occupied_cells_.back().x, occupied_cells_.back().y,
-          offset_x_, offset_y_,
-          costmap_->getSizeInMetersX(), costmap_->getSizeInMetersY());
-      }
+      // if (!occupied_cells_.empty())
+      // {
+      //   RCLCPP_WARN_THROTTLE(getLogger(), *getClock(), 2000,
+      //     "Costmap converter: %zu obstacles found. First: (%.2f, %.2f), Last: (%.2f, %.2f). "
+      //     "Costmap origin: (%.2f, %.2f), Size: %.2fx%.2f m",
+      //     occupied_cells_.size(),
+      //     occupied_cells_.front().x, occupied_cells_.front().y,
+      //     occupied_cells_.back().x, occupied_cells_.back().y,
+      //     offset_x_, offset_y_,
+      //     costmap_->getSizeInMetersX(), costmap_->getSizeInMetersY());
+      // }
       // auto marker = std::make_shared<visualization_msgs::msg::Marker>();
       // marker->header.stamp = this->now(); // 使用节点的时间
       // marker->header.frame_id = "odom";   // 非常重要！设置为您代价地图的坐标系，例如 "map" 或 "odom"
