@@ -42,6 +42,8 @@
 //#include <costmap_2d/costmap_2d_ros.h>
 #include <mutex>
 #include <memory>
+#include <thread>
+#include <system_error>
 
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp/executors/single_threaded_executor.hpp>
@@ -182,22 +184,17 @@ public:
     void startWorker(rclcpp::Rate::SharedPtr rate, nav2_costmap_2d::Costmap2D* costmap, bool spin_thread = false)
     {
       setCostmap2D(costmap);
-      
-      if (spin_thread_)
+      stopWorker();
+
       {
-        {
-          std::lock_guard<std::mutex> terminate_lock(terminate_mutex_);
-          need_to_terminate_ = true;
-        }
-        spin_thread_->join();
-        delete spin_thread_;
+        std::lock_guard<std::mutex> terminate_lock(terminate_mutex_);
+        need_to_terminate_ = false;
       }
-      
+
       if (spin_thread)
       {
         RCLCPP_DEBUG(nh_->get_logger(), "Spinning up a thread for the CostmapToPolygons plugin");
-        need_to_terminate_ = false;
-        
+
         // IMPORTANT:
         // In Nav2 component containers, the lifecycle node (e.g. /controller_server) is already added to an executor.
         // Spinning the whole node in another thread/executor will throw:
@@ -216,7 +213,6 @@ public:
         worker_timer_ = nh_->create_wall_timer(
                     rate->period(),
                     std::bind(&BaseCostmapToPolygons::workerCallback, this));
-        spin_thread_ = nullptr;
       }
     }
     
@@ -225,16 +221,28 @@ public:
      */
     void stopWorker()
     {
-      if (worker_timer_) worker_timer_->cancel();
-      worker_cb_group_.reset();
-      if (spin_thread_)
       {
-        {
-          std::lock_guard<std::mutex> terminate_lock(terminate_mutex_);
-          need_to_terminate_ = true;
+        std::lock_guard<std::mutex> terminate_lock(terminate_mutex_);
+        need_to_terminate_ = true;
+        if (worker_executor_) {
+          try {
+            worker_executor_->cancel();
+          } catch (...) {
+          }
         }
-        spin_thread_->join();
-        delete spin_thread_;
+      }
+      if (worker_timer_) {
+        try {
+          worker_timer_->cancel();
+        } catch (...) {
+        }
+      }
+      joinSpinThread();
+      worker_timer_.reset();
+      worker_cb_group_.reset();
+      {
+        std::lock_guard<std::mutex> terminate_lock(terminate_mutex_);
+        worker_executor_.reset();
       }
     }
 
@@ -250,21 +258,73 @@ protected:
     /**
      * @brief Blocking method that checks for new timer events (active if startWorker() is called with spin_thread enabled) 
      */
+    void joinSpinThread()
+    {
+      std::thread* t = nullptr;
+      {
+        std::lock_guard<std::mutex> terminate_lock(terminate_mutex_);
+        t = spin_thread_;
+        spin_thread_ = nullptr;
+      }
+      if (!t) {
+        return;
+      }
+      try {
+        if (t->joinable()) {
+          t->join();
+        }
+      } catch (const std::system_error &) {
+      } catch (...) {
+      }
+      delete t;
+    }
+
     void spinThread()
     {
-      rclcpp::executors::SingleThreadedExecutor exec;
-      if (worker_cb_group_)
+      auto exec = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
       {
-        exec.add_callback_group(worker_cb_group_, nh_->get_node_base_interface());
+        std::lock_guard<std::mutex> terminate_lock(terminate_mutex_);
+        worker_executor_ = exec;
+        if (need_to_terminate_) {
+          worker_executor_.reset();
+          return;
+        }
       }
-      while (rclcpp::ok())
+      if (worker_cb_group_ && nh_)
+      {
+        try {
+          exec->add_callback_group(worker_cb_group_, nh_->get_node_base_interface());
+        } catch (...) {
+          std::lock_guard<std::mutex> terminate_lock(terminate_mutex_);
+          if (worker_executor_ == exec) {
+            worker_executor_.reset();
+          }
+          return;
+        }
+      }
+      while (true)
       {
         {
           std::lock_guard<std::mutex> terminate_lock(terminate_mutex_);
-          if (need_to_terminate_)
+          if (need_to_terminate_) {
             break;
+          }
         }
-        exec.spin_some();
+        try {
+          exec->spin_some();
+        } catch (...) {
+          break;
+        }
+      }
+      try {
+        exec->cancel();
+      } catch (...) {
+      }
+      {
+        std::lock_guard<std::mutex> terminate_lock(terminate_mutex_);
+        if (worker_executor_ == exec) {
+          worker_executor_.reset();
+        }
       }
     }
     
@@ -273,6 +333,12 @@ protected:
      */
     void workerCallback()
     {
+      {
+        std::lock_guard<std::mutex> terminate_lock(terminate_mutex_);
+        if (need_to_terminate_) {
+          return;
+        }
+      }
       updateCostmap2D();
       compute();
     }
@@ -297,6 +363,7 @@ private:
   rclcpp::CallbackGroup::SharedPtr worker_cb_group_;
   rclcpp_lifecycle::LifecycleNode::SharedPtr nh_;
   std::thread* spin_thread_;
+  std::shared_ptr<rclcpp::executors::SingleThreadedExecutor> worker_executor_;
   std::mutex terminate_mutex_;
   bool need_to_terminate_;
 };    
